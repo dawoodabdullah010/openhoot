@@ -1,0 +1,23 @@
+node_modules
+.next
+out
+
+# secrets — never commit
+.env*
+!.env.example
+.vercel
+
+# local run state, contains commenter ids
+scripts/.sent.json
+
+*.log
+.DS_Store
+tsconfig.tsbuildinfo
+
+# build output
+/.next/
+/out/
+tsconfig.tsbuildinfo
+
+# the queue and media live in blob storage, not in the repo
+/data/*.json

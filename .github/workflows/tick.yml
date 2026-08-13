@@ -1,0 +1,87 @@
+name: hoot
+
+# WHY THIS IS A LONG-RUNNING LOOP AND NOT A `*/5` CRON
+#
+# GitHub does not honour frequent cron schedules on a quiet repo. Measured on
+# the sibling project: `*/5` fired at 15:34, 16:29, 17:28, 18:25, 19:32 —
+# roughly hourly. A scheduler that wakes up once an hour is not a scheduler.
+#
+# GitHub controls when a run STARTS, not how long it LASTS. So this starts once
+# and polls every 60 seconds for hours. `concurrency` keeps exactly one run
+# alive and one queued, so the moment the active run ends the queued one takes
+# over and the throttling stops mattering.
+#
+# THIS REQUIRES A PUBLIC REPO. Public repos get unlimited Actions minutes. On a
+# private repo a continuous poller burns the 2,000-minute monthly allowance in
+# about a day and a half — use a hosted cron (cron-job.org) hitting /api/tick
+# every minute instead.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'How long this run should keep polling'
+        required: false
+        default: '330'
+
+concurrency:
+  group: hoot-runner
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    # GitHub hard-kills a job at 6h. Stop short under our own control so the
+    # handover to the queued run is clean rather than a forced kill.
+    timeout-minutes: 340
+    steps:
+      - name: Poll for due posts
+        env:
+          TICK_URL: ${{ secrets.TICK_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          MINUTES: ${{ github.event.inputs.minutes || '330' }}
+        run: |
+          if [ -z "$TICK_URL" ]; then
+            echo "::error::TICK_URL secret is not set. Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+          DEADLINE=$(( SECONDS + MINUTES * 60 ))
+          INTERVAL=60
+          fails=0
+          total=0
+
+          echo "polling every ${INTERVAL}s for ${MINUTES} minutes"
+
+          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            CODE=$(curl -s -m 55 -o /tmp/out.json -w "%{http_code}" \
+              -H "x-cron-secret: $CRON_SECRET" "$TICK_URL" || echo 000)
+
+            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then
+              fails=0
+              # Only speak up when something happened. A silent tick is the
+              # normal case and would otherwise bury the log.
+              PUB=$(python3 -c "import json;d=json.load(open('/tmp/out.json'));print(d.get('published',0))" 2>/dev/null || echo 0)
+              FAIL=$(python3 -c "import json;d=json.load(open('/tmp/out.json'));print(d.get('failed',0))" 2>/dev/null || echo 0)
+              if [ "$PUB" != "0" ] || [ "$FAIL" != "0" ]; then
+                total=$(( total + PUB ))
+                echo "$(date -u +%H:%M:%S)  published $PUB, failed $FAIL  (total $total)"
+                python3 -c "import json;[print('   ',l) for l in json.load(open('/tmp/out.json')).get('log',[])]" 2>/dev/null || true
+              fi
+            else
+              fails=$(( fails + 1 ))
+              echo "$(date -u +%H:%M:%S)  HTTP $CODE  $(head -c 200 /tmp/out.json)"
+              # One blip is a cold start. Ten in a row is broken, and dying
+              # loudly gets an email instead of pretending to work.
+              if [ "$fails" -ge 10 ]; then
+                echo "::error::10 consecutive failures — endpoint down or token expired."
+                exit 1
+              fi
+            fi
+
+            sleep "$INTERVAL"
+          done
+
+          echo "finished: $total published. Handing over to the queued run."
